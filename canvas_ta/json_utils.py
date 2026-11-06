@@ -1,3 +1,5 @@
+from .i18n import t
+
 import json
 import re
 from typing import Any
@@ -82,4 +84,4 @@ def extract_json_from_text(text: str) -> dict[str, Any]:
             repaired = _repair_json_invalid_backslashes(candidate)
             return json.loads(repaired)
 
-    raise ValueError(f"未能从模型输出中提取 JSON: {text}")
+    raise ValueError(t('未能从模型输出中提取 JSON: {v0}', v0=text))

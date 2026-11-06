@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from .i18n import t
+
 import time
 from typing import Any
 
 import requests
 
-from .config import Settings
+from .config import Settings, normalize_thinking
 
 
 class LLMClient:
@@ -14,7 +16,7 @@ class LLMClient:
 
     def _headers(self) -> dict[str, str]:
         if not self.settings.llm_api_key:
-            raise ValueError("缺少 LLM_API_KEY，请在环境变量中配置。")
+            raise ValueError(t('缺少 LLM_API_KEY，请在环境变量中配置。'))
         if self.settings.is_azure_openai:
             return {
                 "api-key": self.settings.llm_api_key,
@@ -29,7 +31,7 @@ class LLMClient:
         if self.settings.is_azure_openai:
             endpoint = self.settings.azure_openai_endpoint.rstrip("/")
             if not endpoint:
-                raise ValueError("使用 Azure OpenAI 时需要配置 AZURE_OPENAI_ENDPOINT。")
+                raise ValueError(t('使用 Azure OpenAI 时需要配置 AZURE_OPENAI_ENDPOINT。'))
             api_version = self.settings.azure_openai_api_version
             return (
                 f"{endpoint}/openai/deployments/{model}/chat/completions"
@@ -44,6 +46,8 @@ class LLMClient:
         temperature: float = 0.2,
         max_tokens: int = 4000,
         response_format: dict[str, str] | None = None,
+        thinking: str | None = None,
+        reasoning_effort: str = "",
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "messages": messages,
@@ -54,8 +58,13 @@ class LLMClient:
             payload["model"] = model
         if response_format:
             payload["response_format"] = response_format
-        if self.settings.llm_thinking:
-            payload["thinking"] = {"type": self.settings.llm_thinking}
+        resolved_thinking = normalize_thinking(self.settings.llm_thinking if thinking is None else thinking)
+        if resolved_thinking:
+            payload["thinking"] = {"type": resolved_thinking}
+        if reasoning_effort:
+            if reasoning_effort not in {"low", "high", "max"}:
+                raise ValueError(t('思考强度必须是 low、high、max 或空白'))
+            payload["reasoning_effort"] = reasoning_effort
 
         max_attempts = max(1, self.settings.llm_max_retries + 1)
         request_url = self._request_url(model)
@@ -87,13 +96,13 @@ class LLMClient:
             sleep_seconds = self.settings.llm_retry_backoff_seconds * attempt
             time.sleep(max(0.0, sleep_seconds))
 
-        raise RuntimeError("LLM 请求失败：超过最大重试次数")
+        raise RuntimeError(t('LLM 请求失败：超过最大重试次数'))
 
     @staticmethod
     def message_text(api_result: dict[str, Any]) -> str:
         choices = api_result.get("choices", [])
         if not choices:
-            raise ValueError(f"模型返回中没有 choices: {api_result}")
+            raise ValueError(t('模型返回中没有 choices: {v0}', v0=api_result))
 
         content = choices[0].get("message", {}).get("content", "")
         if isinstance(content, str):
@@ -101,4 +110,4 @@ class LLMClient:
         if isinstance(content, list):
             parts = [item.get("text", "") for item in content if item.get("type") == "text"]
             return "\n".join(parts).strip()
-        raise ValueError(f"无法解析模型输出内容: {content}")
+        raise ValueError(t('无法解析模型输出内容: {v0}', v0=content))

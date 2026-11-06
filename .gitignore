@@ -1,0 +1,22 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+local_settings.json
+Results/
+student_submissions/
+
+# Local environments, editor files, caches and data
+/.venv/
+/.vscode/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+/真实数据/
+/Results/
+/student_submissions/
+/Answer/
+/.env
+/.env.*
+!/.env.example

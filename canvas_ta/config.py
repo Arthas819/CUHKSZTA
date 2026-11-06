@@ -1,3 +1,5 @@
+from .i18n import t
+
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,6 +10,17 @@ def _as_bool(value: str, default: bool = False) -> bool:
     if not normalized:
         return default
     return normalized in {"1", "true", "yes", "y", "on"}
+
+
+def normalize_thinking(value: str) -> str:
+    normalized = (value or "").strip().lower()
+    if normalized in {"abled", "enabled", "true", "1", "on"}:
+        return "enabled"
+    if normalized in {"disabled", "false", "0", "off"}:
+        return "disabled"
+    if not normalized:
+        return ""
+    raise ValueError(t('思考模式必须是 enabled、disabled 或空白'))
 
 
 def _as_optional_int(value: str) -> int | None:
@@ -67,6 +80,12 @@ def _assignment_answer_file(path: Path, assignment_id: int) -> Path:
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_GRADING_PROMPT = (
+    "你是一位严谨、公平的课程助教。请根据参考答案和评分细则逐题评分。\n"
+    "接受正确的等价解法，并按评分细则给予合理的步骤分；同一错误的后续传播不要重复扣分。\n"
+    "对识别不清的内容标记需要人工复核，不要猜测学生写了什么。\n"
+    "评语简短、具体：指出错误题号和主要错误点；全部正确时给一句简短肯定。"
+)
 _DOTENV_PATH = _PROJECT_ROOT / ".env"
 if not _load_dotenv_with_library(_DOTENV_PATH):
     _load_dotenv_file(_DOTENV_PATH)
@@ -74,22 +93,29 @@ if not _load_dotenv_with_library(_DOTENV_PATH):
 
 @dataclass
 class Settings:
-    workflow_mode: str = os.getenv("WORKFLOW_MODE", "canvas").lower()
-    ocr_provider: str = os.getenv("OCR_PROVIDER", "vision").lower()
+    workflow_mode: str = os.getenv("WORKFLOW_MODE", "local").lower()
+    ocr_provider: str = os.getenv("OCR_PROVIDER", "mineru").lower()
     mineru_api_key: str = field(default=os.getenv("MINERU_API_KEY", "").strip(), repr=False)
     mineru_base_url: str = os.getenv("MINERU_BASE_URL", "https://mineru.net").rstrip("/")
     mineru_model_version: str = os.getenv("MINERU_MODEL_VERSION", "vlm")
     mineru_poll_seconds: float = _as_float(os.getenv("MINERU_POLL_SECONDS", "5"), 5.0)
     mineru_timeout: int = int(os.getenv("MINERU_TIMEOUT", "1800"))
-    grading_profile: str = os.getenv("GRADING_PROFILE", "legacy")
+    grading_profile: str = os.getenv("GRADING_PROFILE", "rubric")
     rubric_file: Path = Path(os.getenv("RUBRIC_FILE", "./Answer/rubric.json"))
     llm_thinking: str = os.getenv("LLM_THINKING", "").strip()
+    vision_thinking: str = normalize_thinking(os.getenv("VISION_THINKING", ""))
+    grading_thinking: str = normalize_thinking(os.getenv("GRADING_THINKING", ""))
+    vision_max_tokens: int = int(os.getenv("VISION_MAX_TOKENS", "4000"))
+    vision_reasoning_effort: str = os.getenv("VISION_REASONING_EFFORT", "").strip()
+    grading_reasoning_effort: str = os.getenv("GRADING_REASONING_EFFORT", "").strip()
     grading_max_tokens: int = int(os.getenv("GRADING_MAX_TOKENS", "8000"))
     local_skip_pages: str = os.getenv("LOCAL_SKIP_PAGES", "")
     canvas_url: str = os.getenv("CANVAS_URL", "https://canvas.shufe.edu.cn")
     canvas_token: str = field(default=os.getenv("CANVAS_TOKEN", ""), repr=False)
-    course_id: int = int(os.getenv("COURSE_ID", "39108"))
-    assignment_id: int = int(os.getenv("ASSIGNMENT_ID", "35418"))
+    course_id: str | int = os.getenv("COURSE_ID", "").strip()
+    assignment_id: str | int = os.getenv("ASSIGNMENT_ID", "1").strip()
+    course_name: str = os.getenv("COURSE_NAME", "").strip()
+    assignment_name: str = os.getenv("ASSIGNMENT_NAME", "").strip()
 
     llm_provider: str = os.getenv("LLM_PROVIDER", "auto").lower()
     llm_api_url: str = os.getenv("LLM_API_URL", "").strip()
@@ -131,21 +157,32 @@ class Settings:
     return_comment_to_canvas: bool = _as_bool(os.getenv("RETURN_COMMENT_TO_CANVAS", "false"))
     total_questions: int | None = _as_optional_int(os.getenv("TOTAL_QUESTIONS", ""))
 
+    answer_path: str = os.getenv("ANSWER_FILE", "").strip()
+    feedback_language: str = os.getenv("FEEDBACK_LANGUAGE", "English")
+    grading_prompt: str = os.getenv("GRADING_PROMPT", DEFAULT_GRADING_PROMPT)
+    vision_api_key: str = field(default=os.getenv("VISION_API_KEY", ""), repr=False)
+    vision_api_url: str = os.getenv("VISION_API_URL", "").strip()
+    # Review may open a copied result folder without rebuilding its original hierarchy.
+    review_results_path: str = ""
+
+    @property
+    def resolved_vision_thinking(self) -> str:
+        return normalize_thinking(self.vision_thinking or self.llm_thinking)
+
+    @property
+    def resolved_grading_thinking(self) -> str:
+        return normalize_thinking(self.grading_thinking or self.llm_thinking)
+
     @property
     def answer_file(self) -> Path:
-        configured = os.getenv("ANSWER_FILE", "").strip()
+        configured = self.answer_path.strip()
         if configured:
             configured_path = Path(configured)
-            if configured_path.exists() and configured_path.is_file():
-                return configured_path
+            return configured_path
 
         assignment_matched = _assignment_answer_file(self.answer_dir, self.assignment_id)
         if assignment_matched:
             return assignment_matched
-
-        if configured:
-            # Keep configured path in error messages when no fallback file is found.
-            return Path(configured)
 
         return Path("")
 
@@ -161,11 +198,24 @@ class Settings:
 
     @property
     def assignment_results_dir(self) -> Path:
+        if self.review_results_path:
+            return Path(self.review_results_path)
+        self.validate_identifiers()
+        if self.workflow_mode == "local" and str(self.course_id).strip():
+            return self.results_dir / f"course_{self.course_id}" / self.assignment_tag
         return self.results_dir / self.assignment_tag
 
     @property
     def assignment_history_dir(self) -> Path:
         return self.assignment_results_dir / "history"
+
+    def validate_identifiers(self) -> None:
+        import re
+        for label, value in (("课程号", self.course_id), ("作业号", self.assignment_id)):
+            if not str(value).strip() and label == "课程号":
+                continue
+            if not re.fullmatch(r"[\w-]+", str(value), flags=re.UNICODE):
+                raise ValueError(t('{v0}只能包含字母、数字、下划线或连字符', v0=t(label)))
 
     def ensure_dirs(self) -> None:
         self.download_dir.mkdir(parents=True, exist_ok=True)

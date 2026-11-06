@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .i18n import t
+
 import base64
 import mimetypes
 import re
@@ -35,7 +37,7 @@ class AnswerExtractor:
 
     def extract_text_from_pdf(self, file_path: Path) -> str:
         if fitz is None:
-            raise ImportError("缺少 PyMuPDF，请安装 pymupdf。")
+            raise ImportError(t('缺少 PyMuPDF，请安装 pymupdf。'))
         texts: list[str] = []
         with fitz.open(file_path) as doc:
             for page in doc:
@@ -65,7 +67,7 @@ class AnswerExtractor:
 
     def extract_text_from_docx(self, file_path: Path) -> str:
         if Document is None:
-            raise ImportError("缺少 python-docx，请安装 python-docx。")
+            raise ImportError(t('缺少 python-docx，请安装 python-docx。'))
         doc = Document(file_path)
         paragraph_text = "\n".join(p.text.strip() for p in doc.paragraphs if p.text.strip())
 
@@ -189,7 +191,7 @@ class AnswerExtractor:
 
     def _pdf_to_image_urls(self, file_path: Path) -> list[tuple[int, str]]:
         if fitz is None:
-            raise ImportError("需要 pymupdf 渲染扫描版 PDF。")
+            raise ImportError(t('需要 pymupdf 渲染扫描版 PDF。'))
 
         image_urls: list[tuple[int, str]] = []
         with fitz.open(file_path) as doc:
@@ -200,7 +202,7 @@ class AnswerExtractor:
 
     def _image_to_data_url(self, file_path: Path) -> str:
         if fitz is None:
-            raise ImportError("需要 pymupdf 处理图片压缩。")
+            raise ImportError(t('需要 pymupdf 处理图片压缩。'))
 
         with fitz.open(file_path) as doc:
             page = doc.load_page(0)
@@ -227,8 +229,13 @@ class AnswerExtractor:
                 {"role": "user", "content": content},
             ],
             temperature=0,
-            max_tokens=4000,
+            max_tokens=self.settings.vision_max_tokens,
+            thinking=self.settings.resolved_vision_thinking,
+            reasoning_effort=self.settings.vision_reasoning_effort,
         )
+        self.last_vision_response = result
+        if result.get("choices", [{}])[0].get("finish_reason") == "length":
+            raise ValueError(t('OCR 响应被截断，请增加 VISION_MAX_TOKENS 后重试'))
         return extract_json_from_text(self.llm.message_text(result))
 
     def extract_with_vision(self, file_path: Path) -> dict[str, Any]:
@@ -281,7 +288,7 @@ class AnswerExtractor:
             return "text", text
         if suffix in self.IMAGE_SUFFIXES:
             return "vision", ""
-        raise ValueError(f"不支持的文件类型: {suffix}")
+        raise ValueError(t('不支持的文件类型: {v0}', v0=suffix))
 
     def _extract_zip_file(self, zip_path: Path, output_dir: Path) -> list[Path]:
         if output_dir.exists():
@@ -400,9 +407,7 @@ class AnswerExtractor:
     def load_standard_answer(self, answer_file: Path) -> str:
         if not answer_file or not answer_file.exists():
             raise FileNotFoundError(
-                f"未找到标准答案文件: {answer_file}\n"
-                "请将答案文件放入 Answer/ 目录（文件名包含 ASSIGNMENT_ID，支持 txt/md/pdf/docx/图片），"
-                "或设置有效的 ANSWER_FILE。"
+                t('未找到标准答案文件: {v0}\n请将答案文件放入 Answer/ 目录（文件名包含 ASSIGNMENT_ID，支持 txt/md/pdf/docx/图片），或设置有效的 ANSWER_FILE。', v0=answer_file)
             )
         route, text = self.route_and_extract(answer_file)
         if route == "text":
@@ -420,7 +425,7 @@ class AnswerExtractor:
     def load_student_answers(self, student_files: list[Path]) -> tuple[str, str, list[str]]:
         candidates = self.expand_student_files(student_files)
         if not candidates:
-            raise ValueError("未发现可解析的附件（支持 pdf/docx/txt/md/tex/图片/zip）")
+            raise ValueError(t('未发现可解析的附件（支持 pdf/docx/txt/md/tex/图片/zip）'))
 
         merged_parts: list[str] = []
         routes: list[str] = []
@@ -439,7 +444,7 @@ class AnswerExtractor:
             )
 
         if not merged_parts:
-            raise ValueError("附件已解析，但未提取到有效文本")
+            raise ValueError(t('附件已解析，但未提取到有效文本'))
 
         route_summary = "+".join(sorted(set(routes))) if routes else "unknown"
         return route_summary, "\n\n".join(merged_parts), processed_files

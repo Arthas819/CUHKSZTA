@@ -1,1 +1,1 @@
-"""CanvasTA modular package."""
+"""CUHKSZTA grading workbench package."""

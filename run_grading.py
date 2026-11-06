@@ -1,5 +1,5 @@
-from canvas_ta.pipeline import run_grading_pipeline
+from run_local_grading import main
 
 
 if __name__ == "__main__":
-    run_grading_pipeline()
+    raise SystemExit(main())

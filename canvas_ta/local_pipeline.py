@@ -1,5 +1,7 @@
-"""Canvas-independent local PDF -> MinerU OCR -> grading -> original review UI."""
+"""Local submission OCR, rubric grading and review artifacts."""
 from __future__ import annotations
+
+from .i18n import t
 
 from datetime import datetime
 import hashlib
@@ -14,7 +16,8 @@ from .config import Settings
 from .grader import Grader
 from .llm_client import LLMClient
 from .mineru_client import MinerUClient, file_hash, write_json
-from .pipeline import _write_result_with_history
+from .result_store import _write_result_with_history
+from .vision_ocr import VisionOCRClient
 
 
 # MinerU 支持 PDF 与常见图片格式；一份提交可能被拆成多个附件。
@@ -40,9 +43,11 @@ def group_student_files(files: list[Path]) -> dict[str, list[Path]]:
     for path in files:
         groups.setdefault(student_name(path), []).append(path)
     for name, group in groups.items():
+        if not name.strip() or name in {".", ".."}:
+            raise ValueError(t('提交文件名必须有有效的姓名前缀'))
         ids = {student_id(p) for p in group} - {""}
         if len(ids) > 1:
-            raise ValueError(f"姓名前缀相同但学号不一致，无法判定为同一学生: {name} -> {sorted(ids)}")
+            raise ValueError(t('姓名前缀相同但学号不一致，无法判定为同一学生: {v0} -> {v1}', v0=name, v1=sorted(ids)))
     return dict(sorted(groups.items()))
 
 
@@ -88,7 +93,7 @@ def grading_text(metadata: dict, skipped_pages: set[int]) -> str:
     candidates = [Path(p) for p in metadata["content_lists"] if p.endswith("_content_list.json")]
     if not candidates:
         if skipped_pages:
-            raise ValueError("OCR 缺少逐页内容列表，无法可靠排除封面")
+            raise ValueError(t('OCR 缺少逐页内容列表，无法可靠排除封面'))
         return Path(metadata["markdown_path"]).read_text(encoding="utf-8")
     blocks = json.loads(candidates[0].read_text(encoding="utf-8"))
     pages: dict[int, list[str]] = {}
@@ -114,36 +119,56 @@ def grading_text(metadata: dict, skipped_pages: set[int]) -> str:
             pages.setdefault(page, []).append(content)
     text = "\n\n".join(f"===== 原PDF第{page}页 =====\n" + "\n\n".join(content) for page, content in sorted(pages.items()))
     if not text.strip():
-        raise ValueError("排除指定页后没有可评分 OCR 内容")
+        raise ValueError(t('排除指定页后没有可评分 OCR 内容'))
     return text
+
+
+def load_rubric(path: Path) -> dict:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    items = document.get("items", []) if isinstance(document, dict) else []
+    if not isinstance(items, list) or not items or any(not isinstance(x, dict) for x in items):
+        raise ValueError(t('评分细则必须含有非空的 items 列表'))
+    numbers = [str(x.get("question_no", "")).strip() for x in items]
+    if not all(numbers) or len(set(numbers)) != len(numbers):
+        raise ValueError(t('评分细则必须含有题号不重复的 items'))
+    for item in items:
+        score = item.get("max_score")
+        if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score) or score <= 0:
+            raise ValueError(t('各题 max_score 必须是大于零的有限数字'))
+    cap = document.get("recorded_grade_cap")
+    if cap is not None and (isinstance(cap, bool) or not isinstance(cap, (int, float))
+                            or not math.isfinite(cap) or cap <= 0):
+        raise ValueError(t('recorded_grade_cap 必须是大于零的有限数字'))
+    return document
 
 
 def validate_grading(grading: dict, rubric: list[dict], grade_cap: float | None = None) -> dict:
     """Require every question and authoritative maxima; derive the total locally."""
     expected = {str(x["question_no"]): float(x["max_score"]) for x in rubric}
     if len(expected) != len(rubric):
-        raise ValueError("rubric 存在重复题号")
+        raise ValueError(t('rubric 存在重复题号'))
     items = grading.get("items")
     if not isinstance(items, list) or len(items) != len(expected):
-        raise ValueError("评分结果题目数量与 rubric 不一致")
+        raise ValueError(t('评分结果题目数量与 rubric 不一致'))
     seen: set[str] = set()
     for item in items:
         number = str(item.get("question_no"))
         if number not in expected or number in seen:
-            raise ValueError(f"评分结果包含重复或未知题号: {number}")
+            raise ValueError(t('评分结果包含重复或未知题号: {v0}', v0=number))
         seen.add(number)
         score = item.get("score")
         if isinstance(score, bool) or not isinstance(score, (int, float)):
-            raise ValueError(f"题 {number} 得分不是数字")
+            raise ValueError(t('题 {v0} 得分不是数字', v0=number))
         if not math.isfinite(score) or not 0 <= score <= expected[number]:
-            raise ValueError(f"题 {number} 得分越界")
+            raise ValueError(t('题 {v0} 得分越界', v0=number))
         if item.get("max_score") != expected[number]:
-            raise ValueError(f"题 {number} 满分与 rubric 不一致")
+            raise ValueError(t('题 {v0} 满分与 rubric 不一致', v0=number))
         item["standard_answer"] = ""
     grading["items"] = sorted(items, key=lambda x: list(expected).index(str(x["question_no"])))
     grading["model_total_score"] = grading.get("total_score")
     raw_total = sum(item["score"] for item in items)
     grading["raw_total_score"] = raw_total
+    grading["recorded_grade_cap"] = grade_cap
     # 部分作业印刷分之和大于 100，官方规则为记录分 = min(原始分, 上限)。
     grading["total_score"] = min(raw_total, grade_cap) if grade_cap else raw_total
     grading.setdefault("overall_comment", "")
@@ -174,24 +199,36 @@ def grade_with_retry(grader: Grader, *, text: str, reference: str, rubric: list[
 
 def run_local_pipeline(*, settings: Settings | None = None, ocr_only: bool = False,
                        reuse_valid_results: bool = True, skip_approved: bool = True,
+                       student_selector: str | None = None,
                        progress_callback: Callable[[dict], None] | None = None) -> list[Path]:
     s = settings or Settings()
-    if s.ocr_provider != "mineru":
-        raise ValueError("本地入口当前要求 OCR_PROVIDER=mineru")
+    if s.ocr_provider not in {"mineru", "vision"}:
+        raise ValueError(t('OCR_PROVIDER 必须为 mineru 或 vision'))
+    s.validate_identifiers()
     if not ocr_only and s.grading_profile != "rubric":
-        raise ValueError("本地评分入口要求 GRADING_PROFILE=rubric")
+        raise ValueError(t('本地评分入口要求 GRADING_PROFILE=rubric'))
     files = sorted(
         p for p in s.assignment_download_dir.glob("*")
-        if p.is_file() and p.suffix.lower() in SUBMISSION_SUFFIXES
+        if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in SUBMISSION_SUFFIXES
     )
     if not files:
-        raise ValueError(f"本地目录没有可批改的提交文件: {s.assignment_download_dir}")
+        raise ValueError(t('本地目录没有可批改的提交文件: {v0}', v0=s.assignment_download_dir))
     students = group_student_files(files)
+    if student_selector:
+        students = {name: sources for name, sources in students.items()
+                    if name == student_selector or student_id(sources[0]) == student_selector}
+        if len(students) != 1:
+            raise ValueError(t('学生筛选必须匹配且仅匹配一名学生的姓名或学号'))
+        files = [source for sources in students.values() for source in sources]
     if not ocr_only and (not s.rubric_file.is_file() or not s.answer_file.is_file()):
-        raise ValueError("缺少本次参考答案或 rubric 文件")
+        raise ValueError(t('缺少本次参考答案或 rubric 文件'))
+    rubric_doc = load_rubric(s.rubric_file) if not ocr_only else None
+    skipped = {int(x.strip()) for x in s.local_skip_pages.split(",") if x.strip()}
+    if any(page < 1 for page in skipped):
+        raise ValueError(t('排除页码从 1 开始'))
     s.ensure_dirs()
     directory = s.assignment_results_dir
-    run_id = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d_%H%M%S")
+    run_id = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d_%H%M%S_%f")
 
     def event(message: str, current: int = 0, stage: str = "grading"):
         if progress_callback:
@@ -200,19 +237,26 @@ def run_local_pipeline(*, settings: Settings | None = None, ocr_only: bool = Fal
             print(message, flush=True)
 
     # 畸形超长页先切分再 OCR；切分件沿用原文件名，源文件与指纹仍用原件。
-    ocr_files = [normalize_submission(path, s.results_dir / "ocr" / "_normalized") for path in files]
-    ocr = MinerUClient(s).extract_files(ocr_files, s.results_dir / "ocr", progress=event,
-                prepared_batch=s.results_dir / "upload_batch.json")
+    ocr_files = [normalize_submission(path, directory / "ocr" / "_normalized") for path in files]
+    ocr_workspace = directory / "ocr" / s.ocr_provider
+    ocr_client = MinerUClient(s) if s.ocr_provider == "mineru" else VisionOCRClient(s)
+    ocr = ocr_client.extract_files(ocr_files, ocr_workspace, progress=event,
+                prepared_batch=directory / "upload_batch.json")
     if ocr_only:
+        if len(ocr) != len(files):
+            raise ValueError(t('{v0} 个文件识别失败；成功页已缓存，可重试或人工批改', v0=len(files) - len(ocr)))
         return [Path(x["markdown_path"]) for x in ocr.values()]
-    rubric_doc = json.loads(s.rubric_file.read_text(encoding="utf-8"))
     rubric = rubric_doc["items"]
     grade_cap = rubric_doc.get("recorded_grade_cap")
     reference = s.answer_file.read_text(encoding="utf-8")
     grader = Grader(s, LLMClient(s))
     signature = hashlib.sha256(json.dumps({"rubric": rubric, "reference": reference, "grade_cap": grade_cap,
-        "model": s.grading_model, "profile": "rubric", "ocr_options": MinerUClient(s).options,
-        "thinking": s.llm_thinking, "skipped_pages": s.local_skip_pages}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        "model": s.grading_model, "profile": "rubric", "ocr_options": ocr_client.options,
+        "endpoint": s.resolved_llm_api_url, "feedback_language": s.feedback_language,
+        "grading_prompt": s.grading_prompt, "prompt_version": 3,
+        "thinking": s.resolved_grading_thinking, "max_tokens": s.grading_max_tokens,
+        "reasoning_effort": s.grading_reasoning_effort,
+        "skipped_pages": s.local_skip_pages}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     paths = []
     for index, (name, sources) in enumerate(students.items(), start=1):
         path = directory / f"{name}.json"
@@ -221,51 +265,66 @@ def run_local_pipeline(*, settings: Settings | None = None, ocr_only: bool = Fal
             "grading_signature": signature}
         existing = json.loads(path.read_text()) if path.is_file() else {}
         if skip_approved and existing.get("approved"):
-            event(f"跳过已审核结果: {name}", index)
+            event(t('跳过已审核结果: {v0}', v0=name), index)
             paths.append(path)
             continue
         if reuse_valid_results and not existing.get("error") and existing.get("input_fingerprint") == fingerprint and existing.get("grading", {}).get("items"):
-            event(f"复用本次输入对应的评分结果: {name}", index)
+            event(t('复用本次输入对应的评分结果: {v0}', v0=name), index)
             paths.append(path)
             continue
         missing = [source.name for source in sources if source.name not in ocr]
         if missing:
             # OCR 没产出文本（例如畸形扫描件）：记录后继续批改其余学生，由人工看原件。
-            event(f"{name} 的 OCR 未产出文本，已跳过评分: {', '.join(missing)}", index, "saved")
+            event(t('{v0} 的 OCR 未产出文本，已跳过评分: {v1}', v0=name, v1=', '.join(missing)), index, "saved")
             source_files = [str(source.resolve()) for source in sources]
             _write_result_with_history(latest_dir=directory, history_dir=s.assignment_history_dir,
                 run_id=run_id, student_name=name, data={
                     "student_name": name, "user_id": student_id(sources[0]) or None,
-                    "assignment_id": s.assignment_id, "run_id": run_id, "approved": False,
+                    "assignment_id": s.assignment_id, "course_id": s.course_id, "run_id": run_id, "approved": False,
                     "files": [source.name for source in sources],
                     "student_source_files": source_files, "parsed_source_files": source_files,
-                    "extract_route": "mineru", "submission_source": "local_mineru",
+                    "extract_route": s.ocr_provider, "submission_source": "local_" + s.ocr_provider,
                     "student_answer_text": "", "ocr_failed_files": missing,
                     "needs_manual_review": True, "needs_retry": True,
-                    "error": "MinerU 未返回可用识别文本，请人工批改原件: " + ", ".join(missing)})
+                    "error": t("OCR 未返回可用识别文本，请人工批改原件: ") + ", ".join(missing)})
             paths.append(path)
             continue
         metas = [ocr[source.name] for source in sources]
-        skipped = {int(x.strip()) for x in s.local_skip_pages.split(",") if x.strip()}
-        page_texts = [grading_text(meta, skipped) for meta in metas]
+        try:
+            page_texts = [grading_text(meta, skipped) for meta in metas]
+        except ValueError as exc:
+            event(t('{v0} 的 OCR 内容不可评分: {v1}', v0=name, v1=exc), index, "saved")
+            source_paths = [str(source.resolve()) for source in sources]
+            _write_result_with_history(latest_dir=directory, history_dir=s.assignment_history_dir,
+                run_id=run_id, student_name=name, data={
+                    "student_name": name, "user_id": student_id(sources[0]) or None,
+                    "course_id": s.course_id, "assignment_id": s.assignment_id, "approved": False,
+                    "student_source_files": source_paths, "parsed_source_files": source_paths,
+                    "submission_source": "local_" + s.ocr_provider, "error": str(exc),
+                    "needs_retry": True, "needs_manual_review": True})
+            paths.append(path)
+            continue
         # 多附件学生的每个附件单独分段，避免不同附件的页码互相混淆。
         text = page_texts[0] if len(page_texts) == 1 else "\n\n".join(
             f"===== 附件 {source.name} =====\n{page_text}"
             for source, page_text in zip(sources, page_texts, strict=True)
         )
         source_paths = [str(source.resolve()) for source in sources]
-        grading_input = Path(metas[0]["markdown_path"]).parent.parent / "grading_input.md"
+        grading_input = directory / "grading_inputs" / f"{name}.md"
+        grading_input.parent.mkdir(parents=True, exist_ok=True)
         grading_input.write_text(text, encoding="utf-8")
-        data = {"student_name": name, "user_id": student_id(sources[0]) or None, "assignment_id": s.assignment_id,
+        data = {"student_name": name, "user_id": student_id(sources[0]) or None, "assignment_id": s.assignment_id, "course_id": s.course_id,
                 "run_id": run_id, "files": [source.name for source in sources], "approved": False,
                 "student_source_files": source_paths, "parsed_source_files": source_paths,
-                "extract_route": "mineru", "student_answer_text": text, "ocr_metadata": metas[0],
-                "ocr_markdown_file": str(metas[0]["markdown_path"]), "submission_source": "local_mineru",
+                "extract_route": s.ocr_provider, "student_answer_text": text, "ocr_metadata": metas[0],
+                "ocr_markdown_file": str(metas[0]["markdown_path"]), "submission_source": "local_" + s.ocr_provider,
                 "grading_input_file": str(grading_input), "excluded_pages": sorted(skipped),
                 "grading_model": s.grading_model, "grading_profile": "rubric", "input_fingerprint": fingerprint,
+                "grading_prompt": s.grading_prompt, "feedback_language": s.feedback_language, "course_name": s.course_name, "assignment_name": s.assignment_name,
+                "grading_thinking": s.resolved_grading_thinking, "grading_max_tokens": s.grading_max_tokens,
                 "reference_answer_file": str(s.answer_file.resolve()), "rubric_file": str(s.rubric_file.resolve()),
                 "needs_manual_review": True}
-        event(f"DeepSeek 正在批改: {name}", index)
+        event(t('评分模型正在批改: {v0}', v0=name), index)
 
         def record(attempt: int, response: dict) -> None:
             suffix = "" if attempt == 0 else f".retry{attempt}"
@@ -277,20 +336,20 @@ def run_local_pipeline(*, settings: Settings | None = None, ocr_only: bool = Fal
             data["usage"] = (grader.last_response or {}).get("usage", {})
             data["needs_retry"] = False
             max_total = sum(float(x["max_score"]) for x in rubric)
-            summary = (f"原始 {data['grading']['raw_total_score']:g}/{max_total:g}，"
-                       f"记录分 {data['grading']['total_score']:g}"
+            summary = (t("原始 {v0:g}/{v1:g}，记录分 {v2:g}", v0=data['grading']['raw_total_score'],
+                          v1=max_total, v2=data['grading']['total_score'])
                        if grade_cap else f"{data['grading']['total_score']:g}/{max_total:g}")
-            event(f"{name} 评分完成: {summary}（待人工审核）", index, "saved")
+            event(t('{v0} 评分完成: {v1}（待人工审核）', v0=name, v1=summary), index, "saved")
         except Exception as exc:
             error = str(exc)
-            for secret in (s.llm_api_key, s.mineru_api_key):
+            for secret in (s.llm_api_key, s.mineru_api_key, s.vision_api_key):
                 if secret:
                     error = error.replace(secret, "[REDACTED]")
             data["error"] = error
             data["needs_retry"] = True
-            event(f"{name} 评分失败，OCR 已保留: {error}", index, "saved")
+            event(t('{v0} 评分失败，OCR 已保留: {v1}', v0=name, v1=error), index, "saved")
         _write_result_with_history(latest_dir=directory, history_dir=s.assignment_history_dir,
                                    run_id=run_id, student_name=name, data=data)
         paths.append(path)
-    event("本地批改流程结束", len(students), "done")
+    event(t('本地批改流程结束'), len(students), "done")
     return paths
