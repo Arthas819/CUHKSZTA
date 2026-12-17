@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .i18n import t
+from .job_control import checkpoint
 
 import hashlib
 import json
@@ -58,6 +59,7 @@ class MinerUClient:
                         "enable_formula": True, "enable_table": True, "language": "ch"}
 
     def _api(self, method: str, route: str, **kwargs) -> dict:
+        checkpoint()
         try:
             response = requests.request(method, self.settings.mineru_base_url + route,
                 headers={"Authorization": "Bearer " + self.settings.mineru_api_key},
@@ -139,6 +141,7 @@ class MinerUClient:
 
         batch = state["batch"]
         for path, url in zip(files, batch["file_urls"], strict=True):
+            checkpoint()
             if path.name in state["uploaded"]:
                 continue
             try:
@@ -173,6 +176,7 @@ class MinerUClient:
         results_by_name = {r["file_name"]: r for r in results}
         for record in signature:
             name = record["file_name"]
+            checkpoint()
             if name in outputs:
                 continue
             destination = workspace / (Path(name).stem + "_" + record["sha256"][:10])

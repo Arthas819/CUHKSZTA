@@ -1,22 +1,20 @@
+# Private configuration and credentials
 .env
-.venv/
-__pycache__/
-.pytest_cache/
-*.pyc
+.env.*
+!.env.example
 local_settings.json
-Results/
-student_submissions/
 
-# Local environments, editor files, caches and data
-/.venv/
-/.vscode/
+# Student inputs and grading outputs
+Data/
+Results/
+Answer/
+student_submissions/
+真实数据/
+
+# Local tools and generated files
+.venv/
+.vscode/
 __pycache__/
-*.py[cod]
 .pytest_cache/
-/真实数据/
-/Results/
-/student_submissions/
-/Answer/
-/.env
-/.env.*
-!/.env.example
+*.py[cod]
+releases/

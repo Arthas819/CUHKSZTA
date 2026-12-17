@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
+from .mineru_client import write_json
 
 def _result_path(results_dir: Path, student_name: str) -> Path:
     return results_dir / f"{student_name}.json"
@@ -17,12 +17,12 @@ def _write_result_with_history(
     data: dict[str, Any],
 ) -> Path:
     latest_path = _result_path(latest_dir, student_name)
-    latest_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_json(latest_path, data)
 
     run_history_dir = history_dir / run_id
     run_history_dir.mkdir(parents=True, exist_ok=True)
     history_path = _result_path(run_history_dir, student_name)
-    history_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_json(history_path, data)
     return latest_path
 
 

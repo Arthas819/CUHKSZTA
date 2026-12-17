@@ -220,6 +220,55 @@ def test_end_to_end_local_pipeline_without_platform_or_cloud(tmp_path, monkeypat
     assert "canvas_ta.canvas_service" not in __import__("sys").modules
 
 
+def test_stop_after_model_response_saves_result_and_retry_reuses_it(tmp_path, monkeypatch):
+    from shutil import copyfile
+    from canvas_ta.job_control import JobStopped, RunControl, control_context
+
+    settings, source = project(tmp_path)
+    copyfile(source, source.parent / "Second Student_200000002_A1.pdf")
+    control = RunControl()
+    calls = []
+    published = []
+
+    class OCR:
+        options = {"provider": "vision"}
+
+        def __init__(self, settings):
+            pass
+
+        def extract_files(self, files, workspace, **kwargs):
+            workspace.mkdir(parents=True, exist_ok=True)
+            md = workspace / "full.md"
+            md.write_text("student work")
+            return {p.name: {"markdown_path": str(md), "content_lists": []} for p in files}
+
+    class Grader:
+        last_response = None
+
+        def __init__(self, *args):
+            pass
+
+        def grade_answer(self, *args, **kwargs):
+            calls.append("grade")
+            if len(calls) == 1:
+                control.stop()  # A user clicks Stop while the response is in flight.
+            return record()["grading"]
+
+    def progress(event):
+        if event.get("result_path"):
+            path = Path(event["result_path"])
+            assert json.loads(path.read_text())["grading"]["total_score"] == 85
+            published.append(path)
+
+    monkeypatch.setattr("canvas_ta.local_pipeline.VisionOCRClient", OCR)
+    monkeypatch.setattr("canvas_ta.local_pipeline.Grader", Grader)
+    with control_context(control), pytest.raises(JobStopped):
+        run_local_pipeline(settings=settings, progress_callback=progress)
+    assert len(calls) == 1 and len(published) == 1
+    paths = run_local_pipeline(settings=settings, progress_callback=progress)
+    assert len(paths) == 2 and len(calls) == 2  # The first result is reused.
+
+
 def test_ui_setup_review_save_and_switch(tmp_path, monkeypatch):
     from streamlit.testing.v1 import AppTest
     import canvas_ta.local_setup as setup
@@ -237,11 +286,11 @@ def test_ui_setup_review_save_and_switch(tmp_path, monkeypatch):
     app.button(key="setup_choose_grade").click().run()
     assert not app.exception
     assert len(app.tabs) == 5
-    assert not any(b.label == "进入批改工作台" for b in app.button)
+    assert not any(b.key in {"setup_enter", "setup_start_grading"} for b in app.button)
     for index in range(3):
         app.button(key=f"setup_next_{index}").click().run()
         assert not app.exception
-        assert not any(b.label == "进入批改工作台" for b in app.button)
+        assert not any(b.key in {"setup_enter", "setup_start_grading"} for b in app.button)
     assert app.session_state.setup_navigation == "04 评分提示词"
     app.selectbox(key="setup_provider").select("mineru").run()
     assert not any(t.label.startswith("OCR API") for t in app.text_input)
@@ -259,6 +308,7 @@ def test_ui_setup_review_save_and_switch(tmp_path, monkeypatch):
     app.button(key="setup_submissions_choose").click().run()
     assert not app.exception
     assert app.text_input(key="setup_submissions").value == str(settings.assignment_download_dir)
+
     app.text_input(key="setup_course_name").set_value("Test Course")
     app.text_input(key="setup_assignment_name").set_value("First Homework")
     app.text_input(key="setup_course").set_value("TEST101")
@@ -269,7 +319,7 @@ def test_ui_setup_review_save_and_switch(tmp_path, monkeypatch):
     app.text_input(key="setup_results").set_value(str(settings.results_dir))
     app.button(key="setup_next_3").click().run()
     assert not app.exception
-    assert app.session_state.setup_navigation == "05 检查并进入"
+    assert app.session_state.setup_navigation == "05 开始批改"
     assert not app.button(key="setup_enter").disabled
     assert any("找到 1 份已保存" in message.value for message in app.success)
     app.checkbox(key="setup_remember").uncheck()
@@ -282,7 +332,7 @@ def test_ui_setup_review_save_and_switch(tmp_path, monkeypatch):
     assert not setup.CONFIG_PATH.exists()
     next(n for n in app.number_input if n.label == "总分（可手动修改）").set_value(88)
     next(t for t in app.text_area if t.label == "总评（可编辑）").set_value("Q2: corrected sign.")
-    next(b for b in app.button if b.label == "保存并标记审核通过").click().run()
+    app.button(key="review_save_approve").click().run()
     assert not app.exception
     saved = json.loads(result.read_text())
     assert saved["approved"] and saved["grading"]["total_score"] == 88
@@ -295,7 +345,7 @@ def test_ui_setup_review_save_and_switch(tmp_path, monkeypatch):
     assert not app.tabs
     app.button(key="setup_choose_grade").click().run()
     assert not app.exception
-    assert not any(b.label == "进入批改工作台" for b in app.button)
+    assert not any(b.key in {"setup_enter", "setup_start_grading"} for b in app.button)
     assert app.text_input(key="setup_course").value == "TEST101"
     assert app.text_area(key="setup_grading_prompt").value == "Give partial credit. Explain errors briefly."
     for index in range(3):
@@ -304,6 +354,226 @@ def test_ui_setup_review_save_and_switch(tmp_path, monkeypatch):
     from canvas_ta.config import DEFAULT_GRADING_PROMPT
     assert app.text_area(key="setup_grading_prompt").value == DEFAULT_GRADING_PROMPT
     assert app.text_input(key="setup_submissions").value == str(settings.assignment_download_dir)
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_start_grading_from_startup_once_and_review_without_api(tmp_path, monkeypatch, language):
+    from dataclasses import asdict
+    from streamlit.testing.v1 import AppTest
+    import canvas_ta.local_setup as setup
+
+    settings, source = project(tmp_path)
+    monkeypatch.setattr(setup, "CONFIG_PATH", tmp_path / "preferences.json")
+    setup.save_project(asdict(settings))
+    calls = []
+    fail = [True]
+
+    def pipeline(**kwargs):
+        from threading import current_thread
+        assert current_thread().name.startswith("grading-")
+        calls.append(kwargs)
+        if fail[0]:
+            raise RuntimeError("temporary failure: " + settings.llm_api_key)
+        kwargs["progress_callback"]({"message": "Grading student", "current": 1, "total": 1})
+        folder = kwargs["settings"].assignment_results_dir
+        folder.mkdir(parents=True, exist_ok=True)
+        result = folder / "Test Student.json"
+        result.write_text(json.dumps(record(approved=False) | {
+            "submission_source": "local_vision", "student_source_files": [str(source)]}))
+        return [result]
+
+    def no_api(*args, **kwargs):
+        raise AssertionError("The UI test must never call a real service")
+
+    monkeypatch.setattr("canvas_ta.workbench_ui.run_local_pipeline", pipeline)
+    monkeypatch.setattr("canvas_ta.llm_client.requests.post", no_api)
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "canvas_ta/review_ui.py", default_timeout=20).run()
+    if language == "en":
+        app.button(key="ui_lang_en").click().run()
+    app.button(key="setup_choose_grade").click().run()
+    assert not any(b.key == "setup_start_grading" for b in app.button)
+    app.text_input(key="setup_llm_api_key").set_value(settings.llm_api_key)
+    app.text_input(key="setup_vision_api_key").set_value(settings.vision_api_key)
+    for index in range(4):
+        app.button(key=f"setup_next_{index}").click().run()
+    assert not app.exception and not calls
+    assert app.button(key="setup_start_grading").label == ("Start AI grading" if language == "en" else "开始 AI 批改")
+    assert app.button(key="setup_enter").disabled  # No saved grades yet.
+    app.checkbox(key="grading_reuse_results").uncheck()
+    app.checkbox(key="grading_include_approved").check()
+    app.button(key="setup_start_grading").click().run()
+    from canvas_ta.grading_jobs import get_job
+    get_job(app.session_state.grading_job_id).wait()
+    app.run()
+    assert not app.exception and len(calls) == 1
+    assert app.session_state.workbench_mode == "grading"
+    assert not app.tabs  # The request runs after leaving the five-step startup page.
+    assert any("[REDACTED]" in error.value for error in app.error)
+    app.run()
+    assert len(calls) == 1  # A rerender of a failed run cannot spend API credits again.
+    fail[0] = False
+    app.button(key="grading_retry").click().run()
+    get_job(app.session_state.grading_job_id).wait()
+    app.run()
+    assert not app.exception and len(calls) == 2, [error.value for error in app.error]
+    assert calls[-1]["reuse_valid_results"] is False
+    assert calls[-1]["skip_approved"] is False
+    assert app.session_state.active_settings.course_id == "TEST101"
+    assert not any(b.key in {"grading_start", "setup_start_grading"} for b in app.button)
+    app.run()
+    assert len(calls) == 2  # Rendering/reloading the review page never repeats grading.
+    app.button(key="workbench_change_project").click().run()
+    app.button(key="setup_choose_grade").click().run()
+    for index in range(4):
+        app.button(key=f"setup_next_{index}").click().run()
+    assert not app.button(key="setup_enter").disabled
+    app.button(key="setup_enter").click().run()
+    assert not app.exception and len(calls) == 2
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_complete_review_skips_approved_wraps_and_finishes(tmp_path, monkeypatch, language):
+    from streamlit.testing.v1 import AppTest
+    import canvas_ta.local_setup as setup
+
+    folder = tmp_path / "saved"
+    folder.mkdir()
+    for index, name in enumerate(("A", "B", "C"), start=1):
+        data = record(str(200000000 + index), approved=name == "B") | {"student_name": name}
+        (folder / f"{name}.json").write_text(json.dumps(data))
+    monkeypatch.setattr(setup, "CONFIG_PATH", tmp_path / "preferences.json")
+    setup.save_project({"results_dir": str(folder)})
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "canvas_ta/review_ui.py", default_timeout=20).run()
+    if language == "en":
+        app.button(key="ui_lang_en").click().run()
+    app.button(key="setup_choose_review").click().run()
+    app.button(key="setup_open_review").click().run()
+    app.selectbox(key="quick_student_selector").select("C").run()
+    score_label = "Total score (editable)" if language == "en" else "总分（可手动修改）"
+    next(n for n in app.number_input if n.label == score_label).set_value(91)
+    app.button(key="review_save_edits").click().run()
+    assert app.selectbox(key="quick_student_selector").value == "C"
+    assert not json.loads((folder / "C.json").read_text())["approved"]
+    app.button(key="review_save_approve").click().run()
+    assert not app.exception
+    assert app.selectbox(key="quick_student_selector").value == "A"
+    saved = json.loads((folder / "C.json").read_text())
+    assert saved["approved"] and saved["grading"]["total_score"] == 91
+    assert not json.loads((folder / "A.json").read_text())["approved"]
+    assert app.session_state.idx == 0
+    app.button(key="review_save_approve").click().run()
+    assert not app.exception
+    assert all(json.loads(p.read_text())["approved"] for p in folder.glob("*.json"))
+    expected = "All submissions have been reviewed" if language == "en" else "全部作业已审核完成"
+    assert any(expected in message.value for message in app.success)
+    assert app.selectbox(key="quick_student_selector").value == "A"
+
+
+def test_ocr_progress_stays_finished_and_can_return_to_setup(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    import canvas_ta.local_setup as setup
+
+    settings, _ = project(tmp_path)
+    monkeypatch.setattr(setup, "CONFIG_PATH", tmp_path / "preferences.json")
+    calls = []
+
+    def pipeline(**kwargs):
+        calls.append(kwargs)
+        assert kwargs["ocr_only"]
+        return []
+
+    monkeypatch.setattr("canvas_ta.workbench_ui.run_local_pipeline", pipeline)
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "canvas_ta/review_ui.py", default_timeout=20).run()
+    app.session_state.active_settings = settings
+    app.session_state.workbench_mode = "grading"
+    app.session_state.grading_run_options = {"ocr_only": True, "include_approved": False, "reuse_valid_results": True}
+    app.session_state.grading_run_requested = True
+    app.run()
+    from canvas_ta.grading_jobs import get_job
+    get_job(app.session_state.grading_job_id).wait()
+    app.run()
+    assert not app.exception and len(calls) == 1
+    assert not app.tabs and app.session_state.workbench_mode == "grading"
+    assert any("识别" in message.value for message in app.success)
+    app.button(key="ui_lang_en").click().run()
+    assert len(calls) == 1
+    assert app.button(key="grading_back_to_setup").label == "Back to grading setup"
+    app.button(key="grading_back_to_setup").click().run()
+    assert not app.exception and len(calls) == 1
+    assert "active_settings" not in app.session_state
+    assert app.session_state.setup_navigation == "05 Start grading"
+    assert app.text_input(key="setup_llm_api_key").value == settings.llm_api_key
+    assert app.text_input(key="setup_submissions").value == settings.submissions_dir
+
+
+def test_live_grading_controls_and_partial_review_remain_responsive(tmp_path, monkeypatch):
+    from threading import Event
+    from streamlit.testing.v1 import AppTest
+    from canvas_ta.grading_jobs import get_job
+    from canvas_ta.job_control import checkpoint
+    from canvas_ta.mineru_client import write_json
+    import canvas_ta.local_setup as setup
+
+    settings, _ = project(tmp_path)
+    monkeypatch.setattr(setup, "CONFIG_PATH", tmp_path / "preferences.json")
+    write_json(settings.assignment_results_dir / "Old result.json", record() | {"student_name": "Old result"})
+    waiting = Event()
+    release = Event()
+    calls = []
+
+    def pipeline(settings, progress_callback, **kwargs):
+        paths = []
+        for index, name in enumerate(("A", "B", "C")):
+            checkpoint()
+            calls.append(name)
+            if name == "B":
+                waiting.set()
+                assert release.wait(8)
+            path = settings.assignment_results_dir / f"{name}.json"
+            write_json(path, record(str(200000000 + index), approved=False) | {"student_name": name})
+            paths.append(path)
+            progress_callback({"stage": "saved", "message": "Saved", "result_path": str(path), "total": 3})
+        return paths
+
+    monkeypatch.setattr("canvas_ta.workbench_ui.run_local_pipeline", pipeline)
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "canvas_ta/review_ui.py", default_timeout=20).run()
+    app.session_state.active_settings = settings
+    app.session_state.workbench_mode = "grading"
+    app.session_state.grading_run_options = {"ocr_only": False, "include_approved": False, "reuse_valid_results": True}
+    app.session_state.grading_run_requested = True
+    app.run()
+    job = get_job(app.session_state.grading_job_id)
+    try:
+        assert waiting.wait(2)
+        app.run()
+        assert not app.exception
+        assert not app.button(key="grading_review_completed").disabled
+        app.button(key="grading_pause").click().run()
+        assert job.snapshot()["state"] == "pausing"
+        app.button(key="grading_review_completed").click().run()
+        assert not app.exception
+        assert app.selectbox(key="quick_student_selector").options == ["A  [📝待审核]"]
+        app.button(key="review_save_approve").click().run()
+        assert not app.exception
+        assert any("当前已完成" in message.value for message in app.success)
+        assert json.loads((settings.assignment_results_dir / "A.json").read_text())["approved"]
+        app.button(key="review_back_to_grading").click().run()
+        assert not app.exception and app.session_state.workbench_mode == "grading"
+        # Exit remains available even while a model request has not returned.
+        app.button(key="grading_back_to_setup").click().run()
+        assert not app.exception and "active_settings" not in app.session_state
+        assert job.snapshot()["state"] == "stopping"
+        assert app.button(key="setup_start_grading").disabled
+        assert app.button(key="setup_return_to_grading")
+        release.set()
+        job.wait(2)
+        assert job.snapshot()["state"] == "stopped" and calls == ["A", "B"]
+        assert len(job.snapshot()["saved_paths"]) == 2
+        assert json.loads((settings.assignment_results_dir / "A.json").read_text())["approved"]
+    finally:
+        release.set()
+        job.control.stop()
+        job.wait(2)
 
 
 @pytest.mark.parametrize("rubric", [{"items": []}, {"items": [{"question_no": "1", "max_score": -5}]},
@@ -423,9 +693,9 @@ def test_review_chooser_opens_and_saves_without_inputs_or_api(tmp_path, monkeypa
     assert not app.exception
     assert app.session_state.workbench_mode == "review"
     assert app.session_state.active_settings.assignment_results_dir == folder
-    assert not any(button.label == "开始本地批改" for button in app.button)
+    assert not any(button.key in {"grading_start", "setup_start_grading"} for button in app.button)
     next(field for field in app.number_input if field.label == "总分（可手动修改）").set_value(90)
-    next(button for button in app.button if button.label == "保存并标记审核通过").click().run()
+    app.button(key="review_save_approve").click().run()
     assert not app.exception
     saved = json.loads(result.read_text())
     assert saved["approved"] and saved["grading"]["total_score"] == 90

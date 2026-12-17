@@ -11,6 +11,7 @@ import fitz
 
 from .config import Settings
 from .i18n import t
+from .job_control import checkpoint
 from .extractor import AnswerExtractor
 from .llm_client import LLMClient
 from .mineru_client import file_hash, write_json
@@ -36,6 +37,7 @@ class VisionOCRClient:
                       prepared_batch: Path | None = None) -> dict[str, dict]:
         outputs = {}
         for source in files:
+            checkpoint()
             digest = file_hash(source)
             key = hashlib.sha256(json.dumps([digest, self.options], sort_keys=True).encode()).hexdigest()[:20]
             destination = workspace / f"{source.stem}_{key}"
@@ -51,6 +53,7 @@ class VisionOCRClient:
                 # Keep only one rendered page in memory; never truncate long submissions.
                 with fitz.open(source) as document:
                     for index, page in enumerate(document):
+                        checkpoint()
                         page_cache = destination / f"page_{index + 1}.json"
                         if page_cache.is_file():
                             block = json.loads(page_cache.read_text(encoding="utf-8"))

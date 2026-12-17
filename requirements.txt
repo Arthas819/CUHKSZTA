@@ -3,6 +3,5 @@ PyMuPDF
 python-docx
 streamlit>=1.65
 python-dotenv
-pytest
 openpyxl
 xlrd

@@ -1,10 +1,9 @@
 """Setup, grade export and feedback delivery panels for the local workbench."""
 from __future__ import annotations
 
-from .i18n import t, translate
+from .i18n import t, translate, current_language, initialize_ui_language
 
 from dataclasses import asdict
-import json
 import os
 from pathlib import Path
 
@@ -17,6 +16,168 @@ from .gradebook import (csv_bytes, fill_bb_template, grade_rows, read_roster, re
                         result_records, roster_index)
 from .local_setup import (PROJECT_ROOT, build_settings, discover_saved_assignments,
                           load_project, load_review_settings, save_project, validate_project)
+from .local_pipeline import run_local_pipeline
+from .grading_jobs import ACTIVE, get_job, start_job
+
+
+def scroll_to_top() -> None:
+    # Application-owned code only: never interpolate student data into scripts.
+    st.html("""<script>
+    requestAnimationFrame(() => {
+        document.querySelectorAll('[data-testid="stMain"], [data-testid="stAppViewContainer"]')
+            .forEach(main => main.scrollTo({top: 0, behavior: 'instant'}));
+        window.scrollTo({top: 0, behavior: 'instant'});
+    });
+    </script>""", unsafe_allow_javascript=True)
+
+
+def _job_entries(job):
+    saved = job.snapshot()["saved_paths"]
+    from .gradebook import result_entries
+    return [(path, record) for path, record in result_entries(job.settings.assignment_results_dir)
+            if str(path.resolve()) in saved]
+
+
+def _job_status(state):
+    labels = {"running": t('正在批改'), "pausing": t('正在暂停，等待当前请求完成'),
+        "paused": t('已暂停'), "stopping": t('正在停止，等待当前请求完成'),
+        "stopped": t('已停止'), "completed": t('已完成'), "failed": t('批改失败')}
+    return labels[state]
+
+
+def _back_to_grading_setup(settings):
+    st.session_state.draft_settings = asdict(settings)
+    st.session_state.pop("active_settings", None)
+    for key in list(st.session_state):
+        if key.startswith(("setup_", "grading_run_")):
+            del st.session_state[key]
+    for key in ("workbench_mode", "run_notice", "review_job_filter"):
+        st.session_state.pop(key, None)
+    st.session_state.setup_mode = "grade"
+    _select_setup_step(4)
+
+
+@st.fragment(run_every=1)
+def _grading_dashboard(job_id):
+    initialize_ui_language()
+    job = get_job(job_id)
+    snapshot = job.snapshot()
+    state = snapshot["state"]
+    entries = _job_entries(job)
+    records = [record for _, record in entries]
+    status, completed = st.columns(2)
+    status.metric(t('任务状态'), _job_status(state))
+    completed.metric(t('已保存的学生结果'), len(entries))
+    event = snapshot["event"]
+    if event.get("message"):
+        st.info(t(event["message"]))
+    total = event.get("total", 0)
+    if total:
+        st.progress(min(1.0, len(entries) / total))
+    st.caption(t('暂停和停止在当前 API 请求结束后生效；已完成结果会保留。'))
+    pause, stop, review = st.columns(3)
+    if state in {"paused", "pausing"}:
+        if pause.button(t('继续批改'), key="grading_resume", use_container_width=True):
+            job.control.resume()
+            st.rerun()
+    elif pause.button(t('暂停批改'), key="grading_pause", disabled=state not in ACTIVE or state == "stopping",
+                      use_container_width=True):
+        job.control.pause()
+        st.rerun()
+    if stop.button(t('停止本次批改'), key="grading_stop", disabled=state not in ACTIVE or state == "stopping",
+                   use_container_width=True):
+        job.control.stop()
+        st.rerun()
+    if review.button(t('查看已完成结果（{v0}）', v0=len(entries)), key="grading_review_completed",
+                     disabled=not entries, use_container_width=True):
+        st.session_state.workbench_mode = "grade"
+        st.session_state.review_job_filter = job.id
+        st.session_state.grading_auto_open = False
+        st.session_state.review_scroll_top = True
+        st.session_state.pop("quick_student_selector", None)
+        st.session_state.idx = 0
+        st.rerun()
+    if state == "failed":
+        st.error(t(snapshot["error"]))
+    if state in {"failed", "stopped"}:
+        if st.button(t('重试批改'), key="grading_retry", type="primary"):
+            st.session_state.grading_run_requested = True
+            st.rerun()
+    if state == "completed":
+        st.success(t('批改任务已完成，已保存 {v0} 份学生结果。', v0=len(entries)) if not job.options["ocr_only"]
+                   else t('识别已完成，可返回设置开始评分。'))
+        if st.session_state.get("grading_auto_open") and not job.options["ocr_only"]:
+            st.session_state.grading_auto_open = False
+            st.session_state.workbench_mode = "grade"
+            st.session_state.review_job_filter = job.id
+            st.session_state.review_scroll_top = True
+            st.rerun()
+    if records:
+        table = grade_rows(records)
+        statuses = {"Approved": t('已审核'), "Pending review": t('待审核'), "Error": t('错误')}
+        st.dataframe([row | {"Status": statuses.get(row["Status"], row["Status"])} for row in table],
+                     column_config={column: t(column) for column in table[0]}, use_container_width=True)
+    if st.button(t('停止并退出批改') if state in ACTIVE else t('返回批改设置'), key="grading_back_to_setup"):
+        if state in ACTIVE:
+            job.control.stop()
+        _back_to_grading_setup(job.settings)
+        st.rerun()
+
+
+def grading_page(settings: Settings) -> None:
+    st.subheader(t('AI 批改进度'))
+    st.caption(t('课程 {v0} · 作业 {v1}', v0=settings.course_id, v1=settings.assignment_id))
+    st.write(t('学生提交：'), str(settings.assignment_download_dir.resolve()))
+    if st.session_state.pop("grading_run_requested", False):
+        job = start_job(settings, st.session_state.grading_run_options, current_language(), run_local_pipeline)
+        st.session_state.grading_job_id = job.id
+        st.session_state.active_settings = job.settings
+        st.session_state.grading_auto_open = True
+        scroll_to_top()
+    job = get_job(st.session_state.get("grading_job_id"))
+    if job is None:
+        st.info(t('当前没有批改任务，请返回设置重新开始。'))
+        if st.button(t('返回批改设置'), key="grading_back_to_setup"):
+            _back_to_grading_setup(settings)
+            st.rerun()
+    else:
+        _grading_dashboard(job.id)
+    st.stop()
+
+
+@st.fragment(run_every=1)
+def grading_review_banner(job_id):
+    initialize_ui_language()
+    job = get_job(job_id)
+    if job is None:
+        return
+    snapshot = job.snapshot()
+    st.info(t('批改任务：{v0} · 已保存 {v1} 份结果', v0=_job_status(snapshot["state"]), v1=len(snapshot["saved_paths"])))
+    progress, refresh = st.columns(2)
+    if progress.button(t('返回批改进度与控制'), key="review_back_to_grading", use_container_width=True):
+        st.session_state.active_settings = job.settings
+        st.session_state.workbench_mode = "grading"
+        st.session_state.grading_auto_open = False
+        st.rerun()
+    if refresh.button(t('刷新已完成结果'), key="review_refresh_completed", use_container_width=True):
+        st.rerun()
+
+
+@st.fragment(run_every=1)
+def _startup_job_banner(job_id):
+    initialize_ui_language()
+    job = get_job(job_id)
+    if job is None:
+        return
+    if job.snapshot()["state"] not in ACTIVE:
+        st.rerun()
+    st.info(t('仍有后台批改任务，请先返回进度页继续或停止，再开始新任务。'))
+    if st.button(t('返回批改进度与控制'), key="setup_return_to_grading"):
+        st.session_state.active_settings = job.settings
+        st.session_state.workbench_mode = "grading"
+        st.session_state.grading_auto_open = False
+        st.rerun()
+
 
 
 def path_input(label: str, value: str, key: str, directory: bool = False,
@@ -88,13 +249,41 @@ button[kind="primary"]:hover { background-color: #71458a; border-color: #71458a;
 """, unsafe_allow_html=True)
 
 
+def apply_review_style() -> None:
+    """Use the available screen width for reading and editing student work."""
+    st.markdown("""
+<style>
+.block-container {
+    max-width: 1920px;
+    padding-left: clamp(1rem, 2vw, 3rem);
+    padding-right: clamp(1rem, 2vw, 3rem);
+    padding-bottom: 3rem;
+}
+[data-testid="stMarkdownContainer"] p,
+[data-testid="stMarkdownContainer"] li,
+[data-testid="stWidgetLabel"] p,
+[data-testid="stSelectbox"] [data-baseweb="select"] div { font-size: 19px; line-height: 1.6; }
+[data-testid="stTextInput"] input,
+[data-testid="stNumberInput"] input,
+[data-testid="stTextArea"] textarea { font-size: 20px; line-height: 1.6; }
+[data-testid="stButton"] button p,
+[data-testid="stDownloadButton"] button p,
+[role="tab"] p { font-size: 18px; line-height: 1.5; }
+[data-testid="stCaptionContainer"] p { font-size: 16px; line-height: 1.6; }
+[data-testid="stCode"] code { font-size: 17px; }
+[data-testid="stHeadingWithActionElements"] h2 { font-size: 1.8rem; }
+[data-testid="stHeadingWithActionElements"] h3 { font-size: 1.5rem; }
+</style>
+""", unsafe_allow_html=True)
+
+
 def _section(number: str, title: str) -> None:
     # Titles are application-owned strings, never student or user input.
     st.markdown(f'<div class="setup-heading"><span class="setup-number">{number}</span>'
                 f'<h3>{title}</h3></div>', unsafe_allow_html=True)
 
 
-SETUP_STEPS = ["01 课程作业", "02 文件路径", "03 模型设置", "04 评分提示词", "05 检查并进入"]
+SETUP_STEPS = ["01 课程作业", "02 文件路径", "03 模型设置", "04 评分提示词", "05 开始批改"]
 
 
 def _select_setup_step(index: int) -> None:
@@ -181,6 +370,10 @@ def _review_setup(values: dict) -> None:
 def setup_page() -> Settings:
     if "active_settings" in st.session_state:
         return st.session_state.active_settings
+    job = get_job(st.session_state.get("grading_job_id"))
+    has_active_job = job is not None and job.snapshot()["state"] in ACTIVE
+    if has_active_job:
+        _startup_job_banner(job.id)
     with st.container(key="setup_flow"):
         mode = _choose_workflow()
         try:
@@ -192,7 +385,7 @@ def setup_page() -> Settings:
         if mode == "review":
             _review_setup(values)
             st.stop()
-        st.markdown(t('按 **1 → 5** 完成设置，每一步点击 **下一步**；最后检查设置并进入工作台。'))
+        st.markdown(t('按 **1 → 5** 完成设置，最后点击 **开始 AI 批改**；查看已有结果请点击 **查看与审核成绩**。'))
         updates = {}
         setup_tabs = st.tabs([t(step) for step in SETUP_STEPS], key="setup_navigation", on_change="rerun")
 
@@ -328,11 +521,12 @@ def setup_page() -> Settings:
             _step_navigation(3)
 
         with setup_tabs[4]:
-            _section("05", t('检查设置并进入工作台'))
+            _section("05", t('检查设置并开始批改'))
             remember = st.checkbox(t('记住本次设置和提示词（不保存 API Key）'), value=True, key="setup_remember")
             if setup_tabs[4].open:
-                st.markdown(t('检查下方摘要。点击 **进入批改工作台** 后，会直接显示此作业已保存的结果。'))
+                st.markdown(t('检查下方摘要，然后点击 **开始 AI 批改**。将直接打开批改进度页面并自动开始，完成后进入成绩审阅页面。'))
                 settings = None
+                records = []
                 try:
                     settings = build_settings(updates)
                     count, files = validate_project(settings)
@@ -348,9 +542,9 @@ def setup_page() -> Settings:
                     st.markdown(t('**实际结果目录**'))
                     st.write(str(settings.assignment_results_dir.resolve()))
                     if records:
-                        st.success(t('找到 {v0} 份已保存的学生结果。进入后即可查看原件、修改成绩与评语，再标记审核通过。', v0=len(records)))
+                        st.success(t('找到 {v0} 份已保存的学生结果，可直接点击“查看与审核成绩”。', v0=len(records)))
                     else:
-                        st.info(t('此目录尚无已保存的结果。进入后，在左侧点击“开始本地批改”生成结果。'))
+                        st.info(t('此目录尚无已保存的结果。点击下方“开始 AI 批改”生成成绩与评语。'))
                     with st.expander(t('核对提交、答案与评分细则路径')):
                         st.write(t('学生提交：'), str(settings.assignment_download_dir.resolve()))
                         st.write(t('参考答案：'), str(settings.answer_file.resolve()))
@@ -358,18 +552,30 @@ def setup_page() -> Settings:
                 except (ValueError, OSError, KeyError, TypeError) as exc:
                     settings = None
                     st.error(t('请返回前面的步骤检查配置：{v0}', v0=exc))
-                st.caption(t('进入工作台只打开已有结果；需要新的批改时，再点击左侧“开始本地批改”。'))
-                previous, launch = st.columns(2, gap="large")
-                previous.button(t('← 上一步'), key="setup_previous_4", on_click=_select_setup_step, args=(3,),
-                    use_container_width=True)
-                enter = launch.button(t('进入批改工作台'), type="primary", key="setup_enter",
-                    disabled=settings is None, use_container_width=True)
-                if enter and settings is not None:
+                with st.expander(t('批改选项')):
+                    include_approved = st.checkbox(t('重新批改已审核学生'), value=False, key='grading_include_approved')
+                    reuse_valid_results = st.checkbox(t('复用已有正常评分结果'), value=True,
+                        help=t('输入与评分配置一致时复用；失败结果会重试。'), key='grading_reuse_results')
+                    ocr_only = st.checkbox(t('仅识别，不评分'), value=False, key='grading_ocr_only')
+                st.caption(t('开始批改会调用所选 API；查看与审核成绩只打开已保存结果。'))
+                launch, review = st.columns(2, gap="large")
+                start = launch.button(t('开始 AI 批改'), type="primary", key="setup_start_grading",
+                    disabled=settings is None or has_active_job, use_container_width=True)
+                enter = review.button(t('查看与审核成绩'), key="setup_enter",
+                    disabled=settings is None or not records, use_container_width=True)
+                st.button(t('← 上一步'), key="setup_previous_4", on_click=_select_setup_step, args=(3,))
+                if (start or enter) and settings is not None:
                     try:
                         if remember:
                             save_project(updates)
+                        st.session_state.setup_grade_draft = updates
                         st.session_state.active_settings = settings
-                        st.session_state.workbench_mode = "grade"
+                        st.session_state.workbench_mode = "grading" if start else "grade"
+                        if start:
+                            st.session_state.grading_run_options = {
+                                "ocr_only": ocr_only, "include_approved": include_approved,
+                                "reuse_valid_results": reuse_valid_results}
+                            st.session_state.grading_run_requested = True
                         st.session_state.project_summary = {"mode": "grade", "count": count, "files": files}
                         st.rerun()
                     except OSError as exc:
@@ -378,9 +584,10 @@ def setup_page() -> Settings:
         st.stop()
 
 
-def export_panel(settings: Settings) -> None:
+def export_panel(settings: Settings, records: list[dict] | None = None) -> None:
     with st.expander(t('成绩总表、Blackboard 导出与邮件反馈')):
-        records = result_records(settings.assignment_results_dir)
+        if records is None:
+            records = result_records(settings.assignment_results_dir)
         if not records:
             st.info(t('批改完成后，所有学生的成绩将在这里汇总。'))
             return

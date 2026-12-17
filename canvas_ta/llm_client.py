@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .i18n import t
+from .job_control import checkpoint
 
 import time
 from typing import Any
@@ -70,6 +71,7 @@ class LLMClient:
         request_url = self._request_url(model)
 
         for attempt in range(1, max_attempts + 1):
+            checkpoint()
             try:
                 response = requests.post(
                     request_url,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .i18n import t
+from .job_control import checkpoint
 
 from datetime import datetime
 import hashlib
@@ -183,6 +184,7 @@ def grade_with_retry(grader: Grader, *, text: str, reference: str, rubric: list[
     """
     last_error: ValueError | None = None
     for attempt, temperature in enumerate(GRADING_TEMPERATURES):
+        checkpoint()
         grader.last_response = None
         try:
             raw = grader.grade_answer(text, reference, total_questions=len(rubric), rubric=rubric,
@@ -230,13 +232,15 @@ def run_local_pipeline(*, settings: Settings | None = None, ocr_only: bool = Fal
     directory = s.assignment_results_dir
     run_id = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d_%H%M%S_%f")
 
-    def event(message: str, current: int = 0, stage: str = "grading"):
+    def event(message: str, current: int = 0, stage: str = "grading", result_path: Path | None = None):
         if progress_callback:
-            progress_callback({"stage": stage, "current": current, "total": len(students), "message": message})
+            progress_callback({"stage": stage, "current": current, "total": len(students), "message": message,
+                               "result_path": str(result_path.resolve()) if result_path else None})
         else:
             print(message, flush=True)
 
     # 畸形超长页先切分再 OCR；切分件沿用原文件名，源文件与指纹仍用原件。
+    checkpoint()
     ocr_files = [normalize_submission(path, directory / "ocr" / "_normalized") for path in files]
     ocr_workspace = directory / "ocr" / s.ocr_provider
     ocr_client = MinerUClient(s) if s.ocr_provider == "mineru" else VisionOCRClient(s)
@@ -259,23 +263,23 @@ def run_local_pipeline(*, settings: Settings | None = None, ocr_only: bool = Fal
         "skipped_pages": s.local_skip_pages}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     paths = []
     for index, (name, sources) in enumerate(students.items(), start=1):
+        checkpoint()
         path = directory / f"{name}.json"
         fingerprint = {"source_sha256": hashlib.sha256(
             "".join(file_hash(source) for source in sources).encode()).hexdigest(),
             "grading_signature": signature}
         existing = json.loads(path.read_text()) if path.is_file() else {}
         if skip_approved and existing.get("approved"):
-            event(t('跳过已审核结果: {v0}', v0=name), index)
+            event(t('跳过已审核结果: {v0}', v0=name), index, "saved", path)
             paths.append(path)
             continue
         if reuse_valid_results and not existing.get("error") and existing.get("input_fingerprint") == fingerprint and existing.get("grading", {}).get("items"):
-            event(t('复用本次输入对应的评分结果: {v0}', v0=name), index)
+            event(t('复用本次输入对应的评分结果: {v0}', v0=name), index, "saved", path)
             paths.append(path)
             continue
         missing = [source.name for source in sources if source.name not in ocr]
         if missing:
             # OCR 没产出文本（例如畸形扫描件）：记录后继续批改其余学生，由人工看原件。
-            event(t('{v0} 的 OCR 未产出文本，已跳过评分: {v1}', v0=name, v1=', '.join(missing)), index, "saved")
             source_files = [str(source.resolve()) for source in sources]
             _write_result_with_history(latest_dir=directory, history_dir=s.assignment_history_dir,
                 run_id=run_id, student_name=name, data={
@@ -287,13 +291,13 @@ def run_local_pipeline(*, settings: Settings | None = None, ocr_only: bool = Fal
                     "student_answer_text": "", "ocr_failed_files": missing,
                     "needs_manual_review": True, "needs_retry": True,
                     "error": t("OCR 未返回可用识别文本，请人工批改原件: ") + ", ".join(missing)})
+            event(t('{v0} 的 OCR 未产出文本，已跳过评分: {v1}', v0=name, v1=', '.join(missing)), index, "saved", path)
             paths.append(path)
             continue
         metas = [ocr[source.name] for source in sources]
         try:
             page_texts = [grading_text(meta, skipped) for meta in metas]
         except ValueError as exc:
-            event(t('{v0} 的 OCR 内容不可评分: {v1}', v0=name, v1=exc), index, "saved")
             source_paths = [str(source.resolve()) for source in sources]
             _write_result_with_history(latest_dir=directory, history_dir=s.assignment_history_dir,
                 run_id=run_id, student_name=name, data={
@@ -302,6 +306,7 @@ def run_local_pipeline(*, settings: Settings | None = None, ocr_only: bool = Fal
                     "student_source_files": source_paths, "parsed_source_files": source_paths,
                     "submission_source": "local_" + s.ocr_provider, "error": str(exc),
                     "needs_retry": True, "needs_manual_review": True})
+            event(t('{v0} 的 OCR 内容不可评分: {v1}', v0=name, v1=exc), index, "saved", path)
             paths.append(path)
             continue
         # 多附件学生的每个附件单独分段，避免不同附件的页码互相混淆。
@@ -324,7 +329,7 @@ def run_local_pipeline(*, settings: Settings | None = None, ocr_only: bool = Fal
                 "grading_thinking": s.resolved_grading_thinking, "grading_max_tokens": s.grading_max_tokens,
                 "reference_answer_file": str(s.answer_file.resolve()), "rubric_file": str(s.rubric_file.resolve()),
                 "needs_manual_review": True}
-        event(t('评分模型正在批改: {v0}', v0=name), index)
+        event(t('评分模型正在批改: {v0}', v0=name), index - 1)
 
         def record(attempt: int, response: dict) -> None:
             suffix = "" if attempt == 0 else f".retry{attempt}"
@@ -339,7 +344,7 @@ def run_local_pipeline(*, settings: Settings | None = None, ocr_only: bool = Fal
             summary = (t("原始 {v0:g}/{v1:g}，记录分 {v2:g}", v0=data['grading']['raw_total_score'],
                           v1=max_total, v2=data['grading']['total_score'])
                        if grade_cap else f"{data['grading']['total_score']:g}/{max_total:g}")
-            event(t('{v0} 评分完成: {v1}（待人工审核）', v0=name, v1=summary), index, "saved")
+            message = t('{v0} 评分完成: {v1}（待人工审核）', v0=name, v1=summary)
         except Exception as exc:
             error = str(exc)
             for secret in (s.llm_api_key, s.mineru_api_key, s.vision_api_key):
@@ -347,9 +352,10 @@ def run_local_pipeline(*, settings: Settings | None = None, ocr_only: bool = Fal
                     error = error.replace(secret, "[REDACTED]")
             data["error"] = error
             data["needs_retry"] = True
-            event(t('{v0} 评分失败，OCR 已保留: {v1}', v0=name, v1=error), index, "saved")
+            message = t('{v0} 评分失败，OCR 已保留: {v1}', v0=name, v1=error)
         _write_result_with_history(latest_dir=directory, history_dir=s.assignment_history_dir,
                                    run_id=run_id, student_name=name, data=data)
         paths.append(path)
+        event(message, index, "saved", path)
     event(t('本地批改流程结束'), len(students), "done")
     return paths

@@ -27,9 +27,14 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 from canvas_ta.i18n import t, initialize_ui_language, language_buttons
-from canvas_ta.local_pipeline import run_local_pipeline
 from canvas_ta.gradebook import result_entries
-from canvas_ta.workbench_ui import setup_page, export_panel, apply_workbench_style
+from canvas_ta.workbench_ui import (setup_page, export_panel, apply_workbench_style, apply_review_style, grading_page,
+                                   scroll_to_top, grading_review_banner, _job_entries)
+from canvas_ta.grading_jobs import ACTIVE, get_job, active_job_for
+from canvas_ta.mineru_client import write_json
+
+REFERENCE_PANEL_HEIGHT = 480
+SUBMISSION_PANEL_HEIGHT = 1200
 
 initialize_ui_language()
 logo_path = project_root / "Logo" / "zh-hans_logo.png"
@@ -43,6 +48,11 @@ with heading:
     st.title(t('CUHKSZTA · AI 作业批改'))
     language_buttons()
 settings = setup_page()
+if st.session_state.get("workbench_mode") == "grading":
+    grading_page(settings)
+apply_review_style()
+if st.session_state.pop("review_scroll_top", False):
+    scroll_to_top()
 results_dir = settings.assignment_results_dir
 course_label = f"{settings.course_id} {settings.course_name}".strip()
 assignment_label = f"{settings.assignment_id} {settings.assignment_name}".strip()
@@ -53,67 +63,40 @@ if isinstance(summary, dict):
         summary_text = t("{v0} 份已保存结果 · 审阅模式", v0=summary["count"])
     elif "count" in summary:
         summary_text = t("{v0} 名学生 · {v1} 个附件", v0=summary["count"], v1=summary["files"])
+section_title, back = st.columns([3, 1], vertical_alignment="center")
+section_title.subheader(t('查看与审核成绩'))
+if back.button(t('返回启动页 / 更换作业'), key="workbench_change_project", use_container_width=True):
+    st.session_state.draft_settings = asdict(st.session_state.active_settings)
+    del st.session_state.active_settings
+    st.session_state.pop("workbench_mode", None)
+    st.session_state.pop("review_job_filter", None)
+    for key in list(st.session_state):
+        if key.startswith(("student_", "setup_")) or key in {"idx", "quick_student_selector"}:
+            del st.session_state[key]
+    st.rerun()
 st.caption(t('课程 {v0} · 作业 {v1} · ', v0=course_label, v1=assignment_label) + summary_text)
 st.caption(t('结果目录：{v0}', v0=results_dir.resolve()))
-
-with st.sidebar:
-    review_mode = st.session_state.get("workbench_mode") == "review"
-    st.header(t('审阅已批改作业') if review_mode else t('批改与审核'))
-    if st.button(t('返回启动页 / 更换作业'), key="workbench_change_project", use_container_width=True):
-        st.session_state.draft_settings = asdict(st.session_state.active_settings)
-        del st.session_state.active_settings
-        st.session_state.pop("workbench_mode", None)
-        # Clear project-specific controls before loading another homework.
-        for key in list(st.session_state):
-            if key.startswith(("student_", "setup_")) or key in {"idx", "quick_student_selector"}:
-                del st.session_state[key]
-        st.rerun()
-    if not review_mode:
-        include_approved = st.checkbox(t('重新批改已审核学生'), value=False, key='grading_include_approved')
-        reuse_valid_results = st.checkbox(t('复用已有正常评分结果'), value=True,
-            help=t('输入与评分配置一致时复用；失败结果会重试。'), key='grading_reuse_results')
-        ocr_only = st.checkbox(t('仅识别，不评分'), value=False, key='grading_ocr_only')
-        if st.button(t('开始本地批改'), type="primary", use_container_width=True, key='grading_start'):
-            progress_slot = st.empty()
-            progress_bar = st.progress(0)
-            def on_progress(event: dict) -> None:
-                progress_slot.info(str(event.get("message", "")))
-                total = event.get("total", 0)
-                if total:
-                    progress_bar.progress(min(1.0, event.get("current", 0) / total))
-            try:
-                if settings.ocr_provider == "mineru" and not settings.mineru_api_key:
-                    raise ValueError(t('请在设置页填写 MinerU API Key'))
-                if settings.ocr_provider == "vision" and not (settings.vision_api_key or settings.llm_api_key):
-                    raise ValueError(t('请在设置页填写多模态 OCR API Key'))
-                if not ocr_only and not settings.llm_api_key:
-                    raise ValueError(t('请在设置页填写评分 API Key'))
-                with st.spinner(t('正在识别与批改…')):
-                    paths = run_local_pipeline(settings=settings, ocr_only=ocr_only,
-                        skip_approved=not include_approved, reuse_valid_results=reuse_valid_results,
-                        progress_callback=on_progress)
-                failures = 0 if ocr_only else sum(bool(json.loads(p.read_text(encoding="utf-8")).get("error")) for p in paths)
-                if failures:
-                    st.session_state.run_notice = t('批改结束，{v0} 份需重试或人工处理。', v0=failures)
-                else:
-                    st.session_state.run_notice = t('{v0}完成，处理 {v1} 份结果。', v0=t('识别') if ocr_only else t('批改'), v1=len(paths))
-                st.rerun()
-            except Exception as exc:
-                error = str(exc)
-                for secret in (settings.llm_api_key, settings.mineru_api_key, settings.vision_api_key):
-                    if secret:
-                        error = error.replace(secret, "[REDACTED]")
-                st.error(t(error))
-    else:
-        st.caption(t('当前为审阅模式，可修改成绩、保存评语并标记审核通过。'))
-    st.divider()
-    standard_window_height = st.slider(t('标准答案滑窗高度'), 120, 720, 320, 20, key='review_reference_height')
-    student_window_height = st.slider(t('学生作业滑窗高度'), 240, 900, 520, 20, key='review_submission_height')
-    st.caption(t('AI 提供参考评分；请对照原件审核后导出或发送评语。'))
+review_job = get_job(st.session_state.get("review_job_filter"))
+if review_job is None:
+    review_job = active_job_for(results_dir)
+    if review_job is not None:
+        # Generic review entry must also exclude submissions still being replaced.
+        st.session_state.review_job_filter = review_job.id
+        st.session_state.grading_job_id = review_job.id
+control_job = review_job or get_job(st.session_state.get("grading_job_id"))
+if control_job is not None and (review_job or control_job.snapshot()["state"] in ACTIVE):
+    grading_review_banner(control_job.id)
+review_entries = _job_entries(review_job) if review_job is not None else result_entries(results_dir)
 
 if "run_notice" in st.session_state:
     st.info(st.session_state.pop("run_notice"))
-export_panel(settings)
+export_panel(settings, [record for _, record in review_entries])
+if st.session_state.pop("review_all_complete", False):
+    st.success(t('全部作业已审核完成，可以导出成绩或发送已审核评语。'))
+elif st.session_state.pop("review_waiting_for_more", False):
+    st.success(t('当前已完成的结果均已审核；后台任务仍在进行，可刷新查看后续结果。'))
+elif st.session_state.pop("review_advanced", False):
+    st.success(t('已保存审核结果，已自动切换到下一份待审核作业。'))
 
 
 def _safe_float(value: object, default: float = 0.0) -> float:
@@ -335,7 +318,7 @@ def _render_pdf(file_path: Path) -> None:
 
             for page_index in range(pages_to_show):
                 page = doc[page_index]
-                pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
+                pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
                 st.image(pix.tobytes("png"), caption=t('第 {v0} 页', v0=page_index + 1), use_container_width=True)
 
     except Exception as exc:
@@ -350,7 +333,7 @@ def _render_docx(file_path: Path) -> None:
         return
     doc = Document(BytesIO(file_path.read_bytes()))
     raw_text = "\n".join(p.text for p in doc.paragraphs if p.text.strip())
-    st.text_area(t('原始 DOCX 文本'), value=raw_text, height=520, disabled=True, key=f'source_docx_text_{file_path.resolve()}')
+    st.text_area(t('原始 DOCX 文本'), value=raw_text, height=1000, disabled=True, key=f'source_docx_text_{file_path.resolve()}')
 
 
 def _render_source_file(file_path: Path) -> None:
@@ -371,7 +354,7 @@ def _render_source_file(file_path: Path) -> None:
 
     if suffix in {".txt", ".md", ".csv", ".json", ".py"}:
         text = file_path.read_text(encoding="utf-8", errors="ignore")
-        st.text_area(t('原始文本'), value=text, height=520, disabled=True, key=f'source_plain_text_{file_path.resolve()}')
+        st.text_area(t('原始文本'), value=text, height=1000, disabled=True, key=f'source_plain_text_{file_path.resolve()}')
         return
 
     if suffix == ".docx":
@@ -435,21 +418,28 @@ def _save_current_file(
         data["needs_manual_review"] = not data["approved"]
     data["teacher_last_modified"] = datetime.now().isoformat(timespec="seconds")
 
-    current_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_json(current_path, data)
 
 if not results_dir.exists():
-    st.warning(t('本次作业尚无结果。请在左侧点击“开始本地批改”。'))
+    st.warning(t('本次作业尚无结果。请返回启动页，在最后一步点击“开始 AI 批改”。'))
     st.stop()
 
-result_files = [path for path, _ in result_entries(results_dir)]
+result_files = [path for path, _ in review_entries]
 if not result_files:
-    st.warning(t('本次作业尚无评分结果。请在左侧开始批改。'))
+    if review_job and review_job.snapshot()["state"] in ACTIVE:
+        st.info(t('尚无已完成的学生结果。可返回进度页控制任务，或稍后刷新查看。'))
+    else:
+        st.warning(t('本次作业尚无评分结果。请返回启动页开始 AI 批改；若仅运行了 OCR，请取消“仅识别，不评分”后重试。'))
     st.stop()
 
 if "idx" not in st.session_state:
     st.session_state.idx = 0
 
 student_names = [p.stem for p in result_files]
+next_student = st.session_state.pop("review_pending_student", None)
+if next_student in student_names:
+    st.session_state.idx = student_names.index(next_student)
+    st.session_state.quick_student_selector = next_student
 student_status_map: dict[str, str] = {}
 for file_path in result_files:
     try:
@@ -497,7 +487,7 @@ key_prefix = f"student_{current_file.resolve()}_{current_file.stat().st_mtime_ns
 
 st.subheader(data.get("student_name", t('未命名学生')))
 
-left, right = st.columns(2)
+left, right = st.columns([1.4, 1], gap="large")
 
 with left:
     st.markdown(t('### 学生作业'))
@@ -510,14 +500,14 @@ with left:
     if not source_files:
         st.warning(t('未记录到原始附件路径'))
     elif len(source_files) == 1:
-        _render_scroll_window(student_window_height, lambda: _render_source_file(source_files[0]))
+        _render_scroll_window(SUBMISSION_PANEL_HEIGHT, lambda: _render_source_file(source_files[0]))
     else:
         tab_titles = [p.name for p in source_files]
         tabs = st.tabs(tab_titles)
         for tab, src in zip(tabs, source_files):
             with tab:
                 _render_scroll_window(
-                    student_window_height,
+                    SUBMISSION_PANEL_HEIGHT,
                     lambda src=src: _render_source_file(src),
                 )
 
@@ -528,7 +518,7 @@ with right:
         review_status = t('已人工审核') if data.get("approved") else t('待人工复核')
         st.caption(t('OCR: {v0} | 评分: {v1} | {v2}', v0=data.get('extract_route', ''), v1=data.get('grading_model', ''), v2=review_status))
         with st.expander(t('OCR 文本（本次评分输入）')):
-            st.text_area(t('OCR 原文'), value=data.get("student_answer_text", ""), height=320, disabled=True, key=f"{key_prefix}_ocr_text")
+            st.text_area(t('OCR 原文'), value=data.get("student_answer_text", ""), height=480, disabled=True, key=f"{key_prefix}_ocr_text")
             st.download_button(t('下载评分输入 Markdown'), data=data.get("student_answer_text", ""), file_name=f"{current_file.stem}_grading_input.md", key=f"{key_prefix}_download_grading_input")
             ocr_file = Path(data.get("ocr_markdown_file", ""))
             if ocr_file.is_file():
@@ -580,7 +570,7 @@ with right:
     st.text_area(
         t('总评（可编辑）'),
         value=grading.get("overall_comment", ""),
-        height=100,
+        height=160,
         key=f"{key_prefix}_overall_comment",
     )
 
@@ -617,7 +607,7 @@ with right:
             st.text_area(
                 t('评语（可编辑）'),
                 value=item.get("comment", ""),
-                height=80,
+                height=120,
                 key=f"{key_prefix}_item_{idx - 1}_comment",
             )
 
@@ -630,7 +620,7 @@ with right:
             st.markdown("---")
             if standard_answer:
                 st.markdown(t('**标准答案**'))
-                _render_standard_answer_window(standard_answer, standard_window_height)
+                _render_standard_answer_window(standard_answer, REFERENCE_PANEL_HEIGHT)
             else:
                 st.caption(t('该题暂无可展示的标准答案（请确认标准答案文件中包含可解析题号）。'))
 
@@ -647,7 +637,21 @@ with col_action_1:
         st.rerun()
 
 with col_action_2:
-    if st.button(t('保存并标记审核通过'), use_container_width=True, key='review_save_approve'):
+    if st.button(t('完成审核并查看下一份'), use_container_width=True, key='review_save_approve'):
         _save_current_file(current_file, data, key_prefix, force_approved=True)
-        st.success(t('已保存并标记为审核通过'))
+        latest_files = [path for path, _ in (_job_entries(review_job) if review_job else result_entries(results_dir))]
+        position = latest_files.index(current_file)
+        ordered = latest_files[position + 1:] + latest_files[:position]
+        pending = next((path for path in ordered
+                        if not json.loads(path.read_text(encoding="utf-8")).get("approved")), None)
+        if pending:
+            # Apply before the selectbox is created on the next render.
+            st.session_state.review_pending_student = pending.stem
+            st.session_state.review_advanced = True
+        else:
+            if review_job and review_job.snapshot()["state"] in ACTIVE:
+                st.session_state.review_waiting_for_more = True
+            else:
+                st.session_state.review_all_complete = True
+        st.session_state.review_scroll_top = True
         st.rerun()
