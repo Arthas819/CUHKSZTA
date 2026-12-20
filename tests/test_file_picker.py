@@ -1,5 +1,6 @@
 """Native picker contracts; never open an interactive dialog in tests."""
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,7 +28,7 @@ def test_native_directory_picker_preserves_unicode_and_spaces(tmp_path, monkeypa
     monkeypatch.setattr(file_picker.subprocess, "run", run)
     assert file_picker.pick_path(title="学生提交文件夹", initial=tmp_path / "missing/deeper", directory=True) == str(chosen)
     assert "--directory" in captured["command"]
-    assert f"--filename={tmp_path}/" in captured["command"]
+    assert f"--filename={tmp_path}{os.sep}" in captured["command"]
     assert captured["options"]["encoding"] == "utf-8"
     assert "shell" not in captured["options"]
 
