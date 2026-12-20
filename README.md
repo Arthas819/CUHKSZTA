@@ -2,7 +2,7 @@
 
 CUHKSZTA 的精简本地运行版本。选择学生作业和评分要求，完成 OCR、AI 评分、人工审核，再导出成绩或发送评语。
 
-详细更新见 [CHANGELOG.md](CHANGELOG.md)。本版本仅包含运行代码、测试、CUHK 标识和文档，不附带学生作业、参考答案、成绩或账号配置。
+本版本仅包含运行代码、测试、CUHK 标识和文档，不附带学生作业、参考答案、成绩或账号配置。
 
 ## 启动
 
@@ -14,7 +14,9 @@ python3 -m venv .venv
 .venv/bin/python run_cuhkszta.py
 ```
 
-浏览器打开 **http://127.0.0.1:8501**。macOS / Linux 也可运行 `bash start_local.command`。
+浏览器打开 **http://127.0.0.1:8501**。
+
+macOS / Linux 也可运行 `bash start_local.command`。
 
 ## 使用
 
