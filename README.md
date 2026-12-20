@@ -40,6 +40,8 @@ macOS / Linux 也可运行 `bash start_local.command`。
 
 配置可直接在页面填写，也可复制 `.env.example` 为 `.env` 后填写。
 
+### 以下API需要在平台页面中自行填入：
+
 MinerU (OCR) API申请: https://mineru.net/OpenSourceTools/Extractor
 
 千问API申请: https://platform.qianwenai.com/home/
