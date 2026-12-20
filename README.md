@@ -2,7 +2,7 @@
 
 CUHKSZTA 的精简本地运行版本。选择学生作业和评分要求，完成 OCR、AI 评分、人工审核，再导出成绩或发送评语。
 
-本版本仅包含运行代码、测试、CUHK 标识和文档，不附带学生作业、参考答案、成绩或账号配置。
+本版本仅包含运行代码、测试、CUHKSZ 标识和文档，不附带学生作业、参考答案、成绩或账号配置。
 
 ## 启动
 
@@ -34,9 +34,9 @@ macOS / Linux 也可运行 `bash start_local.command`。
 
 学生提交命名为 `姓名_学号_描述.pdf`；支持 PDF、JPG、JPEG、PNG，同一学生多个附件合并评分。参考答案使用 `.md` / `.txt`，以 `## 1.` 等题号标题组织；评分细则为包含 `items`、`question_no`、`max_score` 的 JSON。
 
-建议在本地按 `Data/<课程号>/<作业号>/` 存放材料，并在启动页选择路径。结果默认写入 `Results/`。这些目录均不提交到 Git。
+建议在本地按 `Data/<课程号>/<作业号>/` 存放材料，并在启动页选择路径。结果默认写入 `Results/`。
 
-配置可直接在页面填写，也可复制 `.env.example` 为 `.env` 后填写。记住设置仅保存非敏感选项，API Key 不写入 `local_settings.json`。
+配置可直接在页面填写，也可复制 `.env.example` 为 `.env` 后填写。
 
 ## 命令行与测试
 
@@ -53,4 +53,4 @@ macOS / Linux 也可运行 `bash start_local.command`。
 
 `--regrade` 复用 OCR 缓存重新评分；已审核记录默认跳过。测试使用合成材料和模拟服务。
 
-采用 Apache 2.0 许可，见 [LICENSE](LICENSE)。内部包目录保留 `canvas_ta` 名称以兼容现有导入；运行不依赖 Canvas。
+采用 Apache 2.0 许可，见 [LICENSE](LICENSE)。
