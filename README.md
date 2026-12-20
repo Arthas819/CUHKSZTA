@@ -14,7 +14,7 @@ python3 -m venv .venv
 .venv/bin/python run_cuhkszta.py
 ```
 
-浏览器打开 **http://127.0.0.1:8501**。
+浏览器打开  http://127.0.0.1:8501
 
 macOS / Linux 也可运行 `bash start_local.command`。
 
