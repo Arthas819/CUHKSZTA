@@ -32,7 +32,7 @@ macOS / Linux 也可运行 `bash start_local.command`。
 
 ## 自行准备文件或者API
 
-为保护敏感信息，我们不提供我们在AIE1101、AIE1901、AIE6001等课程的测试作业数据。
+为保护敏感信息，我们不提供我们在AIE1101、AIE1901、AIE6001等课程的完整测试作业数据，仅提供一个AIE6001的匿名测试样例。
 
 学生提交命名为 `姓名_学号_描述.pdf`；支持 PDF、JPG、JPEG、PNG，同一学生多个附件合并评分。参考答案使用 `.md` / `.txt`，以 `## 1.` 等题号标题组织；评分细则为包含 `items`、`question_no`、`max_score` 的 JSON。
 
